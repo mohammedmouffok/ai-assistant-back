@@ -6,6 +6,11 @@ const c = require("../controllers/controllers");
 const router = express.Router();
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024 } });
 
+// Health check
+router.get("/health", (_req, res) => {
+  res.json({ ok: true, geminiConfigured: Boolean((process.env.GEMINI_API_KEY || "").trim()) });
+});
+
 // Phase 1: upload
 router.post("/upload", upload.single("document"), c.uploadDocument);
 

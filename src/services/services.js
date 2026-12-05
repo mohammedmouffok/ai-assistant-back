@@ -1,41 +1,64 @@
 // services.js — the ONLY file that talks to Gemini.
 const { GoogleGenAI } = require("@google/genai");
 
-const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
-const MODEL = "gemini-2.5-flash"; // free-tier model
+const MODEL = process.env.GEMINI_MODEL || "gemini-3.5-flash-lite"; // current free-tier model
 const MAX_DOC_CHARS = 30000;      // keep prompts small (free quota)
 
 const SYSTEM =
   "You are a friendly, accurate tutor. Use ONLY the provided document as your source of truth.";
 
+const CHAT_SYSTEM =
+  "You are Learnwise, a friendly, concise AI study supervisor. Help the student understand concepts step by step. When course documents are provided, prioritize them as your source of truth.";
+
+let cachedClient = null;
+let cachedKey = null;
+
+function getClient() {
+  const apiKey = (process.env.GEMINI_API_KEY || "").trim();
+  if (!apiKey) {
+    const err = new Error("GEMINI_API_KEY is missing in the backend .env file.");
+    err.status = 503;
+    throw err;
+  }
+  if (!cachedClient || cachedKey !== apiKey) {
+    cachedClient = new GoogleGenAI({ apiKey });
+    cachedKey = apiKey;
+  }
+  return cachedClient;
+}
+
 // ---------- low-level helpers ----------
-async function callGemini(prompt, json = false, retry = 1) {
+async function callGemini(prompt, json = false, retry = 1, systemInstruction = SYSTEM) {
+  const ai = getClient();
   try {
     const res = await ai.models.generateContent({
       model: MODEL,
       contents: prompt,
       config: {
-        systemInstruction: SYSTEM,
+        systemInstruction,
         ...(json && { responseMimeType: "application/json" }),
       },
     });
-    return res.text;
+    return res.text || "";
   } catch (err) {
     // free tier rate-limit (429) -> wait and retry once
-    if (retry > 0 && String(err.message).includes("429")) {
+    const isRateLimit = err?.status === 429 || String(err?.message).includes("429");
+    if (retry > 0 && isRateLimit) {
       await new Promise((r) => setTimeout(r, 5000));
-      return callGemini(prompt, json, retry - 1);
+      return callGemini(prompt, json, retry - 1, systemInstruction);
     }
+    if (isRateLimit) err.status = 429;
     throw err;
   }
 }
 
 async function askJSON(prompt) {
   const raw = await callGemini(prompt, true);
-  return JSON.parse(raw.replace(/```json|```/g, "").trim());
+  const cleaned = raw.replace(/```json|```/g, "").trim();
+  return JSON.parse(cleaned);
 }
 
-const cut = (t) => t.slice(0, MAX_DOC_CHARS);
+const cut = (t) => String(t || "").slice(0, MAX_DOC_CHARS);
 
 // ---------- Phase 2: evaluation ----------
 async function extractTopics(docText) {
@@ -98,10 +121,26 @@ Return JSON only: an array of
  "searchKeywords": [2-3 strings useful to find extra material]}`);
 }
 
+// ---------- Chat ----------
+async function chatReply(messages, combinedDocText = "") {
+  const recent = messages
+    .slice(-16)
+    .map((m) => `${m.role === "user" ? "Student" : "Supervisor"}: ${m.text}`)
+    .join("\n\n");
+
+  const docBlock = combinedDocText.trim()
+    ? `Attached student document(s) (truncated to ${MAX_DOC_CHARS} chars):\n"""${cut(combinedDocText)}"""\n\n`
+    : "";
+
+  const prompt = `${docBlock}Conversation so far:\n${recent}\n\nRespond to the student's latest message clearly and concisely.`;
+  return callGemini(prompt, false, 1, CHAT_SYSTEM);
+}
+
 module.exports = {
   extractTopics,
   generateQuestions,
   generateRoadmap,
   explainStep,
   generateRecommendations,
+  chatReply,
 };

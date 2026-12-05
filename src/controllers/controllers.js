@@ -10,7 +10,10 @@ const sessions = new Map();
 const getSession = (req, res) => {
   const id = req.body?.sessionId || req.params?.sessionId;
   const s = sessions.get(id);
-  if (!s) res.status(404).json({ error: "Session not found. Upload a document first." });
+  if (!s) {
+    res.status(404).json({ error: "Session not found. Upload a document first." });
+    return null;
+  }
   return s;
 };
 
@@ -40,23 +43,34 @@ const handle = (fn) => async (req, res) => {
     await fn(req, res);
   } catch (err) {
     console.error(err);
-    res.status(500).json({ error: "Something went wrong", details: err.message });
+    const status = err.status || 500;
+    res.status(status).json({
+      error: err.status ? err.message : "Something went wrong",
+      details: err.message,
+    });
   }
 };
 
 // ---------- Phase 1: upload ----------
 exports.uploadDocument = handle(async (req, res) => {
   if (!req.file) return res.status(400).json({ error: "No file uploaded" });
-  const { mimetype, buffer } = req.file;
+  const { mimetype, originalname = "", buffer } = req.file;
+  const isPdf = mimetype === "application/pdf" || /\.pdf$/i.test(originalname);
+  const isText =
+    mimetype.startsWith("text/") || /\.(txt|md|csv|json|log)$/i.test(originalname);
+
   let text;
-  if (mimetype === "application/pdf") text = (await pdfParse(buffer)).text;
-  else if (mimetype.startsWith("text/")) text = buffer.toString("utf-8");
+  if (isPdf) text = (await pdfParse(buffer)).text;
+  else if (isText) text = buffer.toString("utf-8");
   else return res.status(400).json({ error: "Only PDF or text files are supported" });
-  if (text.trim().length < 100) return res.status(400).json({ error: "Document is empty or unreadable" });
+
+  if (!text || text.trim().length < 100) {
+    return res.status(400).json({ error: "Document is empty or unreadable (minimum 100 characters)" });
+  }
 
   const sessionId = crypto.randomUUID();
-  sessions.set(sessionId, { text });
-  res.json({ sessionId, characters: text.length });
+  sessions.set(sessionId, { text, filename: originalname });
+  res.json({ sessionId, characters: text.length, filename: originalname });
 });
 
 // ---------- Phase 2: evaluation ----------
@@ -71,12 +85,13 @@ exports.startEvaluation = handle(async (req, res) => {
 
 exports.submitEvaluation = handle(async (req, res) => {
   const s = getSession(req, res);
-  if (!s?.examQuestions) return res.status(400).json({ error: "Start the evaluation first" });
-  // answers = array of chosen option indexes, e.g. [0, 2, 1, ...]
-  s.evaluation = grade(s.examQuestions, req.body.answers || []);
+  if (!s) return;
+  if (!s.examQuestions) return res.status(400).json({ error: "Start the evaluation first" });
+  const answers = Array.isArray(req.body?.answers) ? req.body.answers : [];
+  s.evaluation = grade(s.examQuestions, answers);
   const review = s.examQuestions.map((q, i) => ({
     question: q.question,
-    yourAnswer: req.body.answers?.[i],
+    yourAnswer: answers[i],
     correctIndex: q.correctIndex,
     explanation: q.explanation,
   }));
@@ -86,7 +101,8 @@ exports.submitEvaluation = handle(async (req, res) => {
 // ---------- Phase 3: learning ----------
 exports.getRoadmap = handle(async (req, res) => {
   const s = getSession(req, res);
-  if (!s?.evaluation) return res.status(400).json({ error: "Finish the evaluation first" });
+  if (!s) return;
+  if (!s.evaluation) return res.status(400).json({ error: "Finish the evaluation first" });
   const { weak, strong } = s.evaluation;
   s.roadmap = await services.generateRoadmap(s.text, s.topicNames, weak, strong);
   res.json({ roadmap: s.roadmap });
@@ -94,8 +110,9 @@ exports.getRoadmap = handle(async (req, res) => {
 
 exports.explainStep = handle(async (req, res) => {
   const s = getSession(req, res);
-  if (!s?.roadmap) return res.status(400).json({ error: "Generate the roadmap first" });
-  const step = s.roadmap[req.body.stepIndex];
+  if (!s) return;
+  if (!s.roadmap) return res.status(400).json({ error: "Generate the roadmap first" });
+  const step = s.roadmap[req.body?.stepIndex];
   if (!step) return res.status(400).json({ error: "Invalid stepIndex" });
   res.json({ step, explanation: await services.explainStep(s.text, step) });
 });
@@ -103,19 +120,30 @@ exports.explainStep = handle(async (req, res) => {
 // ---------- Phase 4: quiz ----------
 exports.generateQuiz = handle(async (req, res) => {
   const s = getSession(req, res);
-  if (!s?.evaluation) return res.status(400).json({ error: "Finish the evaluation first" });
+  if (!s) return;
+  if (!s.evaluation) return res.status(400).json({ error: "Finish the evaluation first" });
   const focus = s.evaluation.weak.length ? s.evaluation.weak : s.topicNames;
   s.quizQuestions = await services.generateQuestions(
-    s.text, focus, 8, "Focus on the student's weak topics; mix easy and medium difficulty."
+    s.text,
+    focus,
+    8,
+    "Focus on the student's weak topics; mix easy and medium difficulty."
   );
   res.json({ questions: hideAnswers(s.quizQuestions) });
 });
 
 exports.submitQuiz = handle(async (req, res) => {
   const s = getSession(req, res);
-  if (!s?.quizQuestions) return res.status(400).json({ error: "Generate the quiz first" });
-  s.quizResult = grade(s.quizQuestions, req.body.answers || []);
-  // update weak list: topics still weak after the quiz
+  if (!s) return;
+  if (!s.quizQuestions) return res.status(400).json({ error: "Generate the quiz first" });
+  const answers = Array.isArray(req.body?.answers) ? req.body.answers : [];
+  s.quizResult = grade(s.quizQuestions, answers);
+  // Update weak list and merge latest per-topic percents
+  const topicMap = new Map(s.evaluation.topics.map((t) => [t.topic, t]));
+  for (const t of s.quizResult.topics) {
+    topicMap.set(t.topic, t);
+  }
+  s.evaluation.topics = Array.from(topicMap.values());
   s.evaluation.weak = s.quizResult.weak;
   res.json(s.quizResult);
 });
@@ -123,9 +151,12 @@ exports.submitQuiz = handle(async (req, res) => {
 // ---------- Phase 5: recommendations ----------
 exports.getRecommendations = handle(async (req, res) => {
   const s = getSession(req, res);
-  if (!s?.evaluation) return res.status(400).json({ error: "Finish the evaluation first" });
+  if (!s) return;
+  if (!s.evaluation) return res.status(400).json({ error: "Finish the evaluation first" });
   const weakDetails = s.evaluation.topics.filter((t) => t.percent < 60);
-  if (!weakDetails.length) return res.json({ message: "No weak points. Great job!", recommendations: [] });
+  if (!weakDetails.length) {
+    return res.json({ message: "No weak points. Great job!", recommendations: [] });
+  }
   const recommendations = await services.generateRecommendations(s.text, weakDetails);
   res.json({ recommendations });
 });
